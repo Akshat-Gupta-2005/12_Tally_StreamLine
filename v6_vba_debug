@@ -1,0 +1,374 @@
+Option Explicit
+
+Public Sub RefreshTallyData()
+
+    ' 1. Read parameters
+    Dim ws       As Worksheet
+    Dim wsReport As Worksheet
+    Set ws       = ThisWorkbook.Sheets("Parameters")
+    Set wsReport = ThisWorkbook.Sheets("Report")
+
+    Dim companyName As String
+    Dim fromDateRaw As Date
+    Dim toDateRaw   As Date
+
+    companyName = Trim(CStr(ws.Range("B1").Value))
+    fromDateRaw = CDate(ws.Range("B2").Value)
+    toDateRaw   = CDate(ws.Range("B3").Value)
+
+    ' 2. Convert dates to yyyyMMdd for Tally
+    Dim fromDate As String
+    Dim toDate   As String
+    fromDate = Format(fromDateRaw, "YYYYMMDD")
+    toDate   = Format(toDateRaw,   "YYYYMMDD")
+
+    ' 3. Build the XML request body
+    Dim body As String
+
+    body = "<?xml version=""1.0"" encoding=""utf-16""?>"
+    body = body & "<ENVELOPE>"
+    body = body & "<HEADER>"
+    body = body & "<VERSION>1</VERSION>"
+    body = body & "<TALLYREQUEST>Export</TALLYREQUEST>"
+    body = body & "<TYPE>Data</TYPE>"
+    body = body & "<ID>MyReportLedgerBalances</ID>"
+    body = body & "</HEADER>"
+    body = body & "<BODY><DESC><STATICVARIABLES>"
+    body = body & "<SVCURRENTCOMPANY>" & companyName & "</SVCURRENTCOMPANY>"
+    body = body & "<SVFROMDATE>" & fromDate & "</SVFROMDATE>"
+    body = body & "<SVTODATE>" & toDate & "</SVTODATE>"
+    body = body & "<SVEXPORTFORMAT>ASCII (Comma Delimited)</SVEXPORTFORMAT>"
+    body = body & "</STATICVARIABLES>"
+    body = body & "<TDL><TDLMESSAGE>"
+    body = body & "<REPORT NAME=""MyReportLedgerBalances""><FORMS>MyForm</FORMS></REPORT>"
+    body = body & "<FORM NAME=""MyForm""><PARTS>MyPart</PARTS></FORM>"
+    body = body & "<PART NAME=""MyPart""><LINES>MyLine</LINES><REPEAT>MyLine : MyCollection</REPEAT><SCROLLED>Vertical</SCROLLED></PART>"
+    body = body & "<LINE NAME=""MyLine"">"
+    body = body & "<FIELDS>FldLedgerName, FldLedgerGroup, FldOpeningBalance, FldOpeningBalanceType, FldDebit, FldCredit, FldClosingBalance, FldBalanceType</FIELDS>"
+    body = body & "</LINE>"
+    body = body & "<FIELD NAME=""FldLedgerName""><SET>$Name</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldLedgerGroup""><SET>$Parent</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldOpeningBalance""><SET>if $OpeningBalance = 0 then ""0"" else $$String:$OpeningBalance</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldOpeningBalanceType""><SET>if $$IsDr:$OpeningBalance then ""Dr"" else ""Cr""</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldDebit""><SET>if $DebitTotals = 0 then ""0"" else $$String:$DebitTotals</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldCredit""><SET>if $CreditTotals = 0 then ""0"" else $$String:$CreditTotals</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldClosingBalance""><SET>if $ClosingBalance = 0 then ""0"" else $$String:$ClosingBalance</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldBalanceType""><SET>if $$IsDr:$ClosingBalance then ""Dr"" else ""Cr""</SET></FIELD>"
+    body = body & "<COLLECTION NAME=""MyCollection"">"
+    body = body & "<TYPE>Ledger</TYPE>"
+    body = body & "<FETCH>Name, Parent, OpeningBalance, DebitTotals, CreditTotals, ClosingBalance</FETCH>"
+    body = body & "</COLLECTION>"
+    body = body & "</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
+
+    ' 4. Send HTTP request to Tally
+    Dim http    As Object
+    Dim rawText As String
+
+    Set http = CreateObject("MSXML2.XMLHTTP.6.0")
+
+    On Error GoTo TallyNotRunning
+    http.Open "POST", "http://localhost:9000", False
+    http.setRequestHeader "Content-Type", "text/xml;charset=utf-16"
+    http.send body
+    rawText = http.responseText
+    On Error GoTo 0
+
+    ' 5. Clean the response
+    rawText = Replace(rawText, "," & Chr(13) & Chr(10), Chr(13) & Chr(10))
+    rawText = Replace(rawText, "," & Chr(10), Chr(10))
+
+    ' 6. Split into rows
+    Dim allRows() As String
+    allRows = Split(rawText, Chr(10))
+
+    ' 7. Clear old data and write headers
+    wsReport.Cells.Clear
+
+    Dim headers(1 To 8) As String
+    headers(1) = "Ledger Name"
+    headers(2) = "Ledger Group"
+    headers(3) = "Opening Balance"
+    headers(4) = "Opening Balance Type"
+    headers(5) = "Debit"
+    headers(6) = "Credit"
+    headers(7) = "Closing Balance"
+    headers(8) = "Balance Type"
+
+    Dim col As Integer
+    For col = 1 To 8
+        wsReport.Cells(1, col).Value = headers(col)
+    Next col
+
+    ' 8. Loop through rows and write to Report sheet
+    Dim rowOut     As Long
+    Dim i          As Long
+    Dim oneRow()   As String
+    Dim ledgerName As String
+    rowOut = 2
+
+    For i = 0 To UBound(allRows)
+        Dim cleanRow As String
+        cleanRow = Trim(Replace(allRows(i), Chr(13), ""))
+
+        If cleanRow = "" Then GoTo NextRow
+
+        oneRow = ParseCSVRow(cleanRow)
+
+        If UBound(oneRow) < 7 Then GoTo NextRow
+
+        ledgerName = Trim(oneRow(0))
+        If ledgerName = "" Then GoTo NextRow
+
+        wsReport.Cells(rowOut, 1).Value = ledgerName
+        wsReport.Cells(rowOut, 2).Value = Trim(oneRow(1))
+        wsReport.Cells(rowOut, 3).Value = CleanNum(oneRow(2))
+        wsReport.Cells(rowOut, 4).Value = Trim(oneRow(3))
+        wsReport.Cells(rowOut, 5).Value = CleanNum(oneRow(4))
+        wsReport.Cells(rowOut, 6).Value = CleanNum(oneRow(5))
+        wsReport.Cells(rowOut, 7).Value = CleanNum(oneRow(6))
+        wsReport.Cells(rowOut, 8).Value = Trim(oneRow(7))
+
+        rowOut = rowOut + 1
+NextRow:
+    Next i
+
+    ' 9. Format columns
+    wsReport.Columns("A:H").AutoFit
+    wsReport.Range(wsReport.Cells(2, 3), wsReport.Cells(rowOut - 1, 3)).NumberFormat = "#,##0.00"
+    wsReport.Range(wsReport.Cells(2, 5), wsReport.Cells(rowOut - 1, 7)).NumberFormat = "#,##0.00"
+
+    MsgBox "Done! " & (rowOut - 2) & " ledgers loaded.", vbInformation
+    Exit Sub
+
+TallyNotRunning:
+    MsgBox "Could not connect to Tally. Please make sure Tally is open and running.", vbCritical
+
+End Sub
+
+
+' ── Helper: Clean numeric strings from Tally
+Private Function CleanNum(val As String) As Double
+    val = Trim(val)
+    If val = "" Then
+        CleanNum = 0
+        Exit Function
+    End If
+    val = Replace(val, ",", "")
+    If Left(val, 1) = "(" And Right(val, 1) = ")" Then
+        val = "-" & Mid(val, 2, Len(val) - 2)
+    End If
+    On Error Resume Next
+    CleanNum = CDbl(val)
+    If Err.Number <> 0 Then CleanNum = 0
+    On Error GoTo 0
+End Function
+
+
+' ── Helper: Parse a single CSV line respecting quoted fields
+Private Function ParseCSVRow(line As String) As String()
+    Dim result()  As String
+    Dim fields    As New Collection
+    Dim inQuote   As Boolean
+    Dim current   As String
+    Dim ch        As String
+    Dim k         As Integer
+
+    inQuote = False
+    current = ""
+
+    For k = 1 To Len(line)
+        ch = Mid(line, k, 1)
+        If ch = """" Then
+            inQuote = Not inQuote
+        ElseIf ch = "," And Not inQuote Then
+            fields.Add current
+            current = ""
+        Else
+            current = current & ch
+        End If
+    Next k
+    fields.Add current
+
+    ReDim result(0 To fields.Count - 1)
+    For k = 1 To fields.Count
+        result(k - 1) = fields(k)
+    Next k
+
+    ParseCSVRow = result
+End Function
+
+
+' ================================================================
+'  DIAGNOSTIC MACRO — runs step by step with popups at each stage
+' ================================================================
+
+Public Sub DiagnoseTally()
+
+    ' STEP 1 — Check Parameters sheet exists
+    Dim ws As Worksheet
+    On Error Resume Next
+    Set ws = ThisWorkbook.Sheets("Parameters")
+    On Error GoTo 0
+
+    If ws Is Nothing Then
+        MsgBox "STEP 1 FAILED: No sheet named 'Parameters' found." & vbCrLf & _
+               "Please rename your parameters sheet to exactly: Parameters", vbCritical, "Step 1 - Sheet Check"
+        Exit Sub
+    End If
+    MsgBox "STEP 1 OK: 'Parameters' sheet found.", vbInformation, "Step 1 - Sheet Check"
+
+    ' STEP 2 — Read and show parameter values
+    Dim companyName As String
+    Dim fromDateRaw As String
+    Dim toDateRaw   As String
+    Dim fromDate    As String
+    Dim toDate      As String
+
+    On Error Resume Next
+    companyName = Trim(CStr(ws.Range("B1").Value))
+    fromDateRaw = CStr(ws.Range("B2").Value)
+    toDateRaw   = CStr(ws.Range("B3").Value)
+    On Error GoTo 0
+
+    MsgBox "STEP 2 — Raw values read from Parameters sheet:" & vbCrLf & vbCrLf & _
+           "B1 Company Name : [" & companyName & "]" & vbCrLf & _
+           "B2 From Date    : [" & fromDateRaw & "]" & vbCrLf & _
+           "B3 To Date      : [" & toDateRaw & "]" & vbCrLf & vbCrLf & _
+           "If any of these look wrong, fix them before continuing.", _
+           vbInformation, "Step 2 - Raw Parameters"
+
+    ' STEP 3 — Convert dates
+    On Error GoTo DateError
+    fromDate = Format(CDate(ws.Range("B2").Value), "YYYYMMDD")
+    toDate   = Format(CDate(ws.Range("B3").Value), "YYYYMMDD")
+    On Error GoTo 0
+
+    MsgBox "STEP 3 OK — Dates converted to Tally format:" & vbCrLf & vbCrLf & _
+           "From Date : " & fromDate & vbCrLf & _
+           "To Date   : " & toDate & vbCrLf & vbCrLf & _
+           "These should look like YYYYMMDD e.g. 20240401", _
+           vbInformation, "Step 3 - Date Conversion"
+    GoTo AfterDateError
+DateError:
+    MsgBox "STEP 3 FAILED: Could not convert dates." & vbCrLf & vbCrLf & _
+           "B2 value: [" & fromDateRaw & "]" & vbCrLf & _
+           "B3 value: [" & toDateRaw & "]" & vbCrLf & vbCrLf & _
+           "Make sure B2 and B3 are actual date values in Excel, not plain text.", _
+           vbCritical, "Step 3 - Date Error"
+    Exit Sub
+AfterDateError:
+
+    ' STEP 4 — Check Tally is reachable
+    Dim http As Object
+    Set http = CreateObject("MSXML2.XMLHTTP.6.0")
+
+    On Error GoTo TallyUnreachable
+    http.Open "POST", "http://localhost:9000", False
+    http.setRequestHeader "Content-Type", "text/xml;charset=utf-16"
+    http.send "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>List of Companies</ID></HEADER><BODY><DESC></DESC></BODY></ENVELOPE>"
+    On Error GoTo 0
+
+    MsgBox "STEP 4 OK — Tally is reachable on localhost:9000." & vbCrLf & vbCrLf & _
+           "HTTP Status : " & http.Status & vbCrLf & _
+           "Response Length : " & Len(http.responseText) & " characters", _
+           vbInformation, "Step 4 - Tally Connection"
+    GoTo AfterTallyUnreachable
+TallyUnreachable:
+    MsgBox "STEP 4 FAILED — Cannot connect to Tally on localhost:9000." & vbCrLf & vbCrLf & _
+           "Please check:" & vbCrLf & _
+           "1. Tally is open" & vbCrLf & _
+           "2. Gateway of Tally is on the screen (not just the logo)" & vbCrLf & _
+           "3. Tally port is set to 9000 (F12 > Advanced Config > Client/Server)", _
+           vbCritical, "Step 4 - Tally Unreachable"
+    Exit Sub
+AfterTallyUnreachable:
+
+    ' STEP 5 — Send actual report request and show raw response
+    Dim body As String
+    body = "<?xml version=""1.0"" encoding=""utf-16""?>"
+    body = body & "<ENVELOPE><HEADER>"
+    body = body & "<VERSION>1</VERSION>"
+    body = body & "<TALLYREQUEST>Export</TALLYREQUEST>"
+    body = body & "<TYPE>Data</TYPE>"
+    body = body & "<ID>MyReportLedgerBalances</ID>"
+    body = body & "</HEADER>"
+    body = body & "<BODY><DESC><STATICVARIABLES>"
+    body = body & "<SVCURRENTCOMPANY>" & companyName & "</SVCURRENTCOMPANY>"
+    body = body & "<SVFROMDATE>" & fromDate & "</SVFROMDATE>"
+    body = body & "<SVTODATE>" & toDate & "</SVTODATE>"
+    body = body & "<SVEXPORTFORMAT>ASCII (Comma Delimited)</SVEXPORTFORMAT>"
+    body = body & "</STATICVARIABLES>"
+    body = body & "<TDL><TDLMESSAGE>"
+    body = body & "<REPORT NAME=""MyReportLedgerBalances""><FORMS>MyForm</FORMS></REPORT>"
+    body = body & "<FORM NAME=""MyForm""><PARTS>MyPart</PARTS></FORM>"
+    body = body & "<PART NAME=""MyPart""><LINES>MyLine</LINES><REPEAT>MyLine : MyCollection</REPEAT><SCROLLED>Vertical</SCROLLED></PART>"
+    body = body & "<LINE NAME=""MyLine"">"
+    body = body & "<FIELDS>FldLedgerName, FldLedgerGroup, FldOpeningBalance, FldOpeningBalanceType, FldDebit, FldCredit, FldClosingBalance, FldBalanceType</FIELDS>"
+    body = body & "</LINE>"
+    body = body & "<FIELD NAME=""FldLedgerName""><SET>$Name</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldLedgerGroup""><SET>$Parent</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldOpeningBalance""><SET>if $OpeningBalance = 0 then ""0"" else $$String:$OpeningBalance</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldOpeningBalanceType""><SET>if $$IsDr:$OpeningBalance then ""Dr"" else ""Cr""</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldDebit""><SET>if $DebitTotals = 0 then ""0"" else $$String:$DebitTotals</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldCredit""><SET>if $CreditTotals = 0 then ""0"" else $$String:$CreditTotals</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldClosingBalance""><SET>if $ClosingBalance = 0 then ""0"" else $$String:$ClosingBalance</SET></FIELD>"
+    body = body & "<FIELD NAME=""FldBalanceType""><SET>if $$IsDr:$ClosingBalance then ""Dr"" else ""Cr""</SET></FIELD>"
+    body = body & "<COLLECTION NAME=""MyCollection"">"
+    body = body & "<TYPE>Ledger</TYPE>"
+    body = body & "<FETCH>Name, Parent, OpeningBalance, DebitTotals, CreditTotals, ClosingBalance</FETCH>"
+    body = body & "</COLLECTION>"
+    body = body & "</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
+
+    Set http = CreateObject("MSXML2.XMLHTTP.6.0")
+    http.Open "POST", "http://localhost:9000", False
+    http.setRequestHeader "Content-Type", "text/xml;charset=utf-16"
+    http.send body
+
+    Dim rawText As String
+    rawText = http.responseText
+
+    MsgBox "STEP 5 — Raw response received from Tally:" & vbCrLf & vbCrLf & _
+           "Total response length : " & Len(rawText) & " characters" & vbCrLf & _
+           "First 300 characters  :" & vbCrLf & vbCrLf & _
+           Left(rawText, 300), _
+           vbInformation, "Step 5 - Raw Tally Response"
+
+    ' STEP 6 — Check line splitting
+    Dim cleanText As String
+    cleanText = Replace(rawText, "," & Chr(13) & Chr(10), Chr(13) & Chr(10))
+    cleanText = Replace(cleanText, "," & Chr(10), Chr(10))
+
+    Dim allRows() As String
+    allRows = Split(cleanText, Chr(10))
+
+    MsgBox "STEP 6 — After cleaning and splitting into lines:" & vbCrLf & vbCrLf & _
+           "Total lines found : " & (UBound(allRows) + 1) & vbCrLf & vbCrLf & _
+           "Line 0 : [" & Left(allRows(0), 200) & "]" & vbCrLf & vbCrLf & _
+           "Line 1 : [" & IIf(UBound(allRows) >= 1, Left(allRows(1), 200), "N/A") & "]" & vbCrLf & vbCrLf & _
+           "Line 2 : [" & IIf(UBound(allRows) >= 2, Left(allRows(2), 200), "N/A") & "]", _
+           vbInformation, "Step 6 - Line Split Check"
+
+    ' STEP 7 — Check column count on first data row
+    Dim firstDataRow As String
+    Dim firstParsed() As String
+    firstDataRow = Trim(Replace(allRows(0), Chr(13), ""))
+    firstParsed = ParseCSVRow(firstDataRow)
+
+    MsgBox "STEP 7 — Column parse check on first row:" & vbCrLf & vbCrLf & _
+           "Number of columns found : " & (UBound(firstParsed) + 1) & vbCrLf & _
+           "(We need exactly 8)" & vbCrLf & vbCrLf & _
+           "Col 1 (Ledger Name)         : [" & IIf(UBound(firstParsed) >= 0, firstParsed(0), "MISSING") & "]" & vbCrLf & _
+           "Col 2 (Ledger Group)        : [" & IIf(UBound(firstParsed) >= 1, firstParsed(1), "MISSING") & "]" & vbCrLf & _
+           "Col 3 (Opening Balance)     : [" & IIf(UBound(firstParsed) >= 2, firstParsed(2), "MISSING") & "]" & vbCrLf & _
+           "Col 4 (OB Type)             : [" & IIf(UBound(firstParsed) >= 3, firstParsed(3), "MISSING") & "]" & vbCrLf & _
+           "Col 5 (Debit)               : [" & IIf(UBound(firstParsed) >= 4, firstParsed(4), "MISSING") & "]" & vbCrLf & _
+           "Col 6 (Credit)              : [" & IIf(UBound(firstParsed) >= 5, firstParsed(5), "MISSING") & "]" & vbCrLf & _
+           "Col 7 (Closing Balance)     : [" & IIf(UBound(firstParsed) >= 6, firstParsed(6), "MISSING") & "]" & vbCrLf & _
+           "Col 8 (Balance Type)        : [" & IIf(UBound(firstParsed) >= 7, firstParsed(7), "MISSING") & "]", _
+           vbInformation, "Step 7 - Column Check"
+
+    MsgBox "Diagnosis complete!" & vbCrLf & vbCrLf & _
+           "Share screenshots of Steps 5, 6, and 7 popups to identify the issue.", _
+           vbInformation, "Diagnosis Done"
+
+End Sub
