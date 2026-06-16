@@ -1,0 +1,221 @@
+' ============================================================
+'  TallyConnector.bas
+'  Paste this into a VBA Module (Alt+F11 → Insert → Module)
+' ============================================================
+
+Option Explicit
+
+' ── Main entry point ── called by the Refresh button on sheet
+Public Sub RefreshTallyData()
+
+    ' 1. Read parameters from the Parameters sheet
+    Dim ws      As Worksheet
+    Dim wsReport As Worksheet
+    Set ws       = ThisWorkbook.Sheets("Parameters")
+    Set wsReport = ThisWorkbook.Sheets("Report")
+
+    Dim companyName As String
+    Dim fromDateRaw As Date
+    Dim toDateRaw   As Date
+
+    companyName = Trim(CStr(ws.Range("B1").Value))
+    fromDateRaw = CDate(ws.Range("B2").Value)
+    toDateRaw   = CDate(ws.Range("B3").Value)
+
+    ' 2. Convert dates to yyyyMMdd for Tally
+    Dim fromDate As String
+    Dim toDate   As String
+    fromDate = Format(fromDateRaw, "YYYYMMDD")
+    toDate   = Format(toDateRaw,   "YYYYMMDD")
+
+    ' 3. Build the XML request body
+    Dim body As String
+    body = "<?xml version=""1.0"" encoding=""utf-16""?>" & vbCrLf & _
+           "<ENVELOPE>" & vbCrLf & _
+           "  <HEADER>" & vbCrLf & _
+           "    <VERSION>1</VERSION>" & vbCrLf & _
+           "    <TALLYREQUEST>Export</TALLYREQUEST>" & vbCrLf & _
+           "    <TYPE>Data</TYPE>" & vbCrLf & _
+           "    <ID>MyReportLedgerBalances</ID>" & vbCrLf & _
+           "  </HEADER>" & vbCrLf & _
+           "  <BODY>" & vbCrLf & _
+           "    <DESC>" & vbCrLf & _
+           "      <STATICVARIABLES>" & vbCrLf & _
+           "        <SVCURRENTCOMPANY>" & companyName & "</SVCURRENTCOMPANY>" & vbCrLf & _
+           "        <SVFROMDATE>" & fromDate & "</SVFROMDATE>" & vbCrLf & _
+           "        <SVTODATE>" & toDate & "</SVTODATE>" & vbCrLf & _
+           "        <SVEXPORTFORMAT>ASCII (Comma Delimited)</SVEXPORTFORMAT>" & vbCrLf & _
+           "      </STATICVARIABLES>" & vbCrLf & _
+           "      <TDL>" & vbCrLf & _
+           "        <TDLMESSAGE>" & vbCrLf & _
+           "          <REPORT NAME=""MyReportLedgerBalances""><FORMS>MyForm</FORMS></REPORT>" & vbCrLf & _
+           "          <FORM NAME=""MyForm""><PARTS>MyPart</PARTS></FORM>" & vbCrLf & _
+           "          <PART NAME=""MyPart""><LINES>MyLine</LINES><REPEAT>MyLine : MyCollection</REPEAT><SCROLLED>Vertical</SCROLLED></PART>" & vbCrLf & _
+           "          <LINE NAME=""MyLine"">" & vbCrLf & _
+           "            <FIELDS>FldLedgerName, FldLedgerGroup, FldOpeningBalance, FldOpeningBalanceType, FldDebit, FldCredit, FldClosingBalance, FldBalanceType</FIELDS>" & vbCrLf & _
+           "          </LINE>" & vbCrLf & _
+           "          <FIELD NAME=""FldLedgerName""><SET>$Name</SET></FIELD>" & vbCrLf & _
+           "          <FIELD NAME=""FldLedgerGroup""><SET>$Parent</SET></FIELD>" & vbCrLf & _
+           "          <FIELD NAME=""FldOpeningBalance""><SET>if $OpeningBalance = 0 then ""0"" else $$String:$OpeningBalance</SET></FIELD>" & vbCrLf & _
+           "          <FIELD NAME=""FldOpeningBalanceType""><SET>if $$IsDr:$OpeningBalance then ""Dr"" else ""Cr""</SET></FIELD>" & vbCrLf & _
+           "          <FIELD NAME=""FldDebit""><SET>if $DebitTotals = 0 then ""0"" else $$String:$DebitTotals</SET></FIELD>" & vbCrLf & _
+           "          <FIELD NAME=""FldCredit""><SET>if $CreditTotals = 0 then ""0"" else $$String:$CreditTotals</SET></FIELD>" & vbCrLf & _
+           "          <FIELD NAME=""FldClosingBalance""><SET>if $ClosingBalance = 0 then ""0"" else $$String:$ClosingBalance</SET></FIELD>" & vbCrLf & _
+           "          <FIELD NAME=""FldBalanceType""><SET>if $$IsDr:$ClosingBalance then ""Dr"" else ""Cr""</SET></FIELD>" & vbCrLf & _
+           "          <COLLECTION NAME=""MyCollection"">" & vbCrLf & _
+           "            <TYPE>Ledger</TYPE>" & vbCrLf & _
+           "            <FETCH>Name, Parent, OpeningBalance, DebitTotals, CreditTotals, ClosingBalance</FETCH>" & vbCrLf & _
+           "          </COLLECTION>" & vbCrLf & _
+           "        </TDLMESSAGE>" & vbCrLf & _
+           "      </TDL>" & vbCrLf & _
+           "    </DESC>" & vbCrLf & _
+           "  </BODY>" & vbCrLf & _
+           "</ENVELOPE>"
+
+    ' 4. Send HTTP request to Tally
+    Dim http     As Object
+    Dim rawText  As String
+
+    Set http = CreateObject("MSXML2.XMLHTTP.6.0")
+
+    On Error GoTo TallyNotRunning
+    http.Open "POST", "http://localhost:9000", False
+    http.setRequestHeader "Content-Type", "text/xml;charset=utf-16"
+    http.send body
+    rawText = http.responseText
+    On Error GoTo 0
+
+    ' 5. Parse the CSV response into rows
+    ' Clean trailing comma before line break (same fix as Power Query)
+    rawText = Replace(rawText, "," & Chr(13) & Chr(10), Chr(13) & Chr(10))
+    rawText = Replace(rawText, "," & Chr(10), Chr(10))
+
+    Dim allRows()  As String
+    Dim oneRow()   As String
+    allRows = Split(rawText, Chr(10))
+
+    ' 6. Clear old data from Report sheet and write headers
+    wsReport.Cells.Clear
+
+    Dim headers(1 To 8) As String
+    headers(1) = "Ledger Name"
+    headers(2) = "Ledger Group"
+    headers(3) = "Opening Balance"
+    headers(4) = "Opening Balance Type"
+    headers(5) = "Debit"
+    headers(6) = "Credit"
+    headers(7) = "Closing Balance"
+    headers(8) = "Balance Type"
+
+    Dim col As Integer
+    For col = 1 To 8
+        wsReport.Cells(1, col).Value = headers(col)
+    Next col
+
+    ' 7. Loop through rows and write to Report sheet
+    Dim rowOut  As Long
+    Dim i       As Long
+    Dim ledgerName As String
+    rowOut = 2
+
+    For i = 0 To UBound(allRows)
+        Dim cleanRow As String
+        cleanRow = Trim(Replace(allRows(i), Chr(13), ""))
+
+        ' Skip empty rows
+        If cleanRow = "" Then GoTo NextRow
+
+        oneRow = ParseCSVRow(cleanRow)
+
+        ' Need at least 8 columns, skip malformed rows
+        If UBound(oneRow) < 7 Then GoTo NextRow
+
+        ledgerName = Trim(oneRow(0))
+        If ledgerName = "" Then GoTo NextRow
+
+        ' Write text columns
+        wsReport.Cells(rowOut, 1).Value = ledgerName               ' Ledger Name
+        wsReport.Cells(rowOut, 2).Value = Trim(oneRow(1))          ' Ledger Group
+        wsReport.Cells(rowOut, 4).Value = Trim(oneRow(3))          ' Opening Balance Type
+        wsReport.Cells(rowOut, 8).Value = Trim(oneRow(7))          ' Balance Type
+
+        ' Write numeric columns (CleanNum equivalent)
+        wsReport.Cells(rowOut, 3).Value = CleanNum(oneRow(2))      ' Opening Balance
+        wsReport.Cells(rowOut, 5).Value = CleanNum(oneRow(4))      ' Debit
+        wsReport.Cells(rowOut, 6).Value = CleanNum(oneRow(5))      ' Credit
+        wsReport.Cells(rowOut, 7).Value = CleanNum(oneRow(6))      ' Closing Balance
+
+        rowOut = rowOut + 1
+NextRow:
+    Next i
+
+    ' 8. Auto-fit columns and format numbers
+    wsReport.Columns("A:H").AutoFit
+    wsReport.Range(wsReport.Cells(2, 3), wsReport.Cells(rowOut - 1, 3)).NumberFormat = "#,##0.00"
+    wsReport.Range(wsReport.Cells(2, 5), wsReport.Cells(rowOut - 1, 7)).NumberFormat = "#,##0.00"
+
+    MsgBox "Done! " & (rowOut - 2) & " ledgers loaded.", vbInformation
+    Exit Sub
+
+TallyNotRunning:
+    MsgBox "Could not connect to Tally. Please make sure Tally is open and running.", vbCritical
+
+End Sub
+
+
+' ── Helper: Clean numeric strings from Tally ──────────────────
+' Handles: "1,00,000"  →  100000
+'          "(500)"     →  -500
+'          ""          →  0
+Private Function CleanNum(val As String) As Double
+    val = Trim(val)
+    If val = "" Then
+        CleanNum = 0
+        Exit Function
+    End If
+    ' Remove thousands commas
+    val = Replace(val, ",", "")
+    ' Convert Tally's (500) negative format to -500
+    If Left(val, 1) = "(" And Right(val, 1) = ")" Then
+        val = "-" & Mid(val, 2, Len(val) - 2)
+    End If
+    On Error Resume Next
+    CleanNum = CDbl(val)
+    If Err.Number <> 0 Then CleanNum = 0
+    On Error GoTo 0
+End Function
+
+
+' ── Helper: Parse a single CSV line respecting quoted fields ──
+' Handles commas inside quoted strings correctly
+Private Function ParseCSVRow(line As String) As String()
+    Dim result()  As String
+    Dim fields    As New Collection
+    Dim inQuote   As Boolean
+    Dim current   As String
+    Dim ch        As String
+    Dim k         As Integer
+
+    inQuote = False
+    current = ""
+
+    For k = 1 To Len(line)
+        ch = Mid(line, k, 1)
+        If ch = """" Then
+            inQuote = Not inQuote
+        ElseIf ch = "," And Not inQuote Then
+            fields.Add current
+            current = ""
+        Else
+            current = current & ch
+        End If
+    Next k
+    fields.Add current  ' last field
+
+    ReDim result(0 To fields.Count - 1)
+    For k = 1 To fields.Count
+        result(k - 1) = fields(k)
+    Next k
+
+    ParseCSVRow = result
+End Function
