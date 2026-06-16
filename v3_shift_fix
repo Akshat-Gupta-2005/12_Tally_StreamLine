@@ -1,0 +1,90 @@
+let
+    // 1. Read parameters from Excel Table named "Parameters"
+    ParamTable = Excel.CurrentWorkbook(){[Name="Parameters"]}[Content],
+    companyName = Text.Trim( Text.From( ParamTable{0}[Value] ) ),
+    fromDateRaw = ParamTable{1}[Value],
+    toDateRaw   = ParamTable{2}[Value],
+
+    // 2. Convert date to yyyyMMdd for Tally
+    ToTallyDate = (d) => Date.ToText( Date.From(d), "yyyyMMdd" ),
+    fromDate = ToTallyDate(fromDateRaw),
+    toDate   = ToTallyDate(toDateRaw),
+
+    // 3. Build XML
+    url = "http://localhost:9000",
+    body = "<?xml version=""1.0"" encoding=""utf-16""?>
+    <ENVELOPE>
+        <HEADER>
+            <VERSION>1</VERSION>
+            <TALLYREQUEST>Export</TALLYREQUEST>
+            <TYPE>Data</TYPE>
+            <ID>MyReportLedgerBalances</ID>
+        </HEADER>
+        <BODY>
+            <DESC>
+                <STATICVARIABLES>
+                    <SVCURRENTCOMPANY>" & companyName & "</SVCURRENTCOMPANY>
+                    <SVFROMDATE>" & fromDate & "</SVFROMDATE>
+                    <SVTODATE>" & toDate & "</SVTODATE>
+                    <SVEXPORTFORMAT>ASCII (Comma Delimited)</SVEXPORTFORMAT>
+                </STATICVARIABLES>
+                <TDL>
+                    <TDLMESSAGE>
+                        <REPORT NAME=""MyReportLedgerBalances""><FORMS>MyForm</FORMS></REPORT>
+                        <FORM NAME=""MyForm""><PARTS>MyPart</PARTS></FORM>
+                        <PART NAME=""MyPart""><LINES>MyLine</LINES><REPEAT>MyLine : MyCollection</REPEAT><SCROLLED>Vertical</SCROLLED></PART>
+                        <LINE NAME=""MyLine"">
+                            <FIELDS>FldLedgerName, FldLedgerGroup, FldOpeningBalance, FldDebit, FldCredit, FldClosingBalance, FldBalanceType</FIELDS>
+                        </LINE>
+                        <FIELD NAME=""FldLedgerName""><SET>$Name</SET></FIELD>
+                        <FIELD NAME=""FldLedgerGroup""><SET>$Parent</SET></FIELD>
+                        <FIELD NAME=""FldOpeningBalance""><SET>if $OpeningBalance = 0 then ""0"" else $$String:$OpeningBalance</SET></FIELD>
+                        <FIELD NAME=""FldDebit""><SET>if $DebitTotals = 0 then ""0"" else $$String:$DebitTotals</SET></FIELD>
+                        <FIELD NAME=""FldCredit""><SET>if $CreditTotals = 0 then ""0"" else $$String:$CreditTotals</SET></FIELD>
+                        <FIELD NAME=""FldClosingBalance""><SET>if $ClosingBalance = 0 then ""0"" else $$String:$ClosingBalance</SET></FIELD>
+                        <FIELD NAME=""FldBalanceType""><SET>if $$IsDr:$ClosingBalance then ""Dr"" else ""Cr""</SET></FIELD>
+                        
+                        <COLLECTION NAME=""MyCollection"">
+                            <TYPE>Ledger</TYPE>
+                            <FETCH>Name, Parent, OpeningBalance, DebitTotals, CreditTotals, ClosingBalance</FETCH>
+                        </COLLECTION>
+                    </TDLMESSAGE>
+                </TDL>
+            </DESC>
+        </BODY>
+    </ENVELOPE>",
+
+    // 4. Send to Tally & parse response
+    RawText = Text.FromBinary(
+        Web.Contents(url, [
+            Content = Text.ToBinary(body, TextEncoding.Utf16),
+            Headers = [#"Content-Type" = "text/xml;charset=utf-16"]
+        ]),
+        TextEncoding.Utf16
+    ),
+    CleanText = Text.Replace(RawText, ",#(cr,lf)", "#(cr,lf)"),
+    Source = Csv.Document(CleanText, [
+        Delimiter=",", 
+        Columns={"Ledger Name", "Ledger Group", "Opening Balance", "Debit", "Credit", "Closing Balance", "Balance Type"}, 
+        Encoding=1200
+    ]),
+
+    // 5. Transform & type columns
+    CleanNum = (val) => if val = "" or val = null then 0 else Number.From(Text.Replace(Text.Replace(val, ",", ""), "(", "-")),
+
+    Tb101 = Table.TransformColumns(Source, {
+        {"Opening Balance", each CleanNum(_), type number},
+        {"Debit", each CleanNum(_), type number},
+        {"Credit", each CleanNum(_), type number},
+        {"Closing Balance", each CleanNum(_), type number}
+    }),
+    
+    Tb102 = Table.TransformColumnTypes(Tb101, {
+        {"Ledger Name", type text},
+        {"Ledger Group", type text},
+        {"Balance Type", type text}
+    }),
+
+    Tb103 = Table.SelectRows(Tb102, each ([Ledger Name] <> null and [Ledger Name] <> ""))
+in
+    Tb103
